@@ -1,0 +1,16 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        RECICLA_SIGLIP2_SOURCE: "${RECICLA_SIGLIP2_SOURCE:-download}"
+    init: true
+    environment:
+      RECICLA_REJECT_THRESHOLD: "${RECICLA_REJECT_THRESHOLD:-0.60}"
+    ports:
+      - "${RECICLA_PORT:-8501}:8501"
+    volumes:
+      - datos:/app/.recicla
+
+volumes:
+  datos:

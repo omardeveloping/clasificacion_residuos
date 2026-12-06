@@ -1,0 +1,10 @@
+{
+  "nombre": "Sede piloto",
+  "indicaciones": {
+    "plastico": "Contenedor de plásticos",
+    "papel_carton": "Contenedor de papel y cartón",
+    "vidrio": "Contenedor de vidrio",
+    "metal": "Contenedor de metales",
+    "no_aceptado": "Consulta la indicación de la sede para este residuo."
+  }
+}
