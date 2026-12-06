@@ -1,45 +1,28 @@
 import logging
 import os
 import sqlite3
-from datetime import datetime
+from base64 import b64decode
 from pathlib import Path
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 import streamlit as st
 
 from recicla.history import History
-from recicla.images import open_photo, preview_photo
+from recicla.images import MAX_BYTES, open_photo, preview_photo
 from recicla.pretrained import load_pretrained_classifier
 from recicla.site import LABELS, ROOT, load_site
-
-STYLES = """
-<style>
-[data-testid="stHeader"] { display: none; }
-.stMainBlockContainer { max-width: 38rem; padding-top: 2rem; padding-bottom: 2rem; }
-.recicla-hero {
-    background: #103C2E;
-    color: #EAF2EB;
-    padding: clamp(1.25rem, 5vw, 2rem);
-    border-radius: 1.25rem;
-    margin: .4rem 0 1rem;
-}
-.recicla-hero h1 {
-    color: #FFF;
-    font-size: clamp(2rem, 7vw, 3rem);
-    line-height: 1.06;
-    font-weight: 750;
-    padding: 0;
-    margin: 0 0 .65rem;
-}
-.recicla-hero p { color: #EAF2EB; font-size: 1.05rem; margin: 0; }
-.stButton button { min-height: 2.85rem; border-radius: .85rem; }
-[data-testid="stImage"] img { border-radius: 1rem; }
-</style>
-"""
+from recicla.web import render_app
 
 PAGE_SIZE = 10
-LOCAL_TIME = ZoneInfo("America/Santiago")
+COMPONENT_KEY = "recicla_ui"
+ANALYSIS_PAGES = {"resultado", "correccion", "repetir"}
+SHELL = """
+<style>
+[data-testid="stHeader"] { display: none; }
+[data-testid="stAppViewContainer"] { background: #e5ede2; }
+.stApp .stMainBlockContainer { max-width: none; padding: 0; }
+</style>
+"""
 
 
 @st.cache_resource(show_spinner=False)
@@ -47,177 +30,108 @@ def classifier_for():
     return load_pretrained_classifier()
 
 
-def navigate(page: str) -> None:
-    if page in {"inicio", "historial", "foto"}:
-        st.session_state.pop("analysis", None)
-    st.session_state.page = page
-    st.rerun()
-
-
-def navigation() -> None:
-    st.divider()
-    home, history = st.columns(2)
-    if home.button("Inicio", width="stretch", icon=":material/home:"):
-        navigate("inicio")
-    if history.button("Historial", width="stretch", icon=":material/history:"):
-        st.session_state.history_page = 0
-        navigate("historial")
-
-
-def home_page(site_name: str) -> None:
-    st.caption(site_name)
-    st.markdown(
-        """
-<div class="recicla-hero">
-    <h1>¿Dónde va este residuo?</h1>
-    <p>Encuentra su contenedor con una foto.</p>
-</div>
-""",
-        unsafe_allow_html=True,
+@st.cache_resource(show_spinner=False)
+def interface():
+    assets = ROOT / "recicla"
+    return st.components.v2.component(
+        "recicla_mockup",
+        html='<div data-recicla></div>',
+        css=(assets / "web.css").read_text(encoding="utf-8"),
+        js=(assets / "web.js").read_text(encoding="utf-8"),
     )
-    if st.button("Tomar o subir foto", type="primary", width="stretch",
-                 icon=":material/photo_camera:"):
-        navigate("foto")
 
 
-def photo_page() -> None:
-    st.header("Foto del residuo")
-    st.write("Fotografía un solo objeto, con buena luz y sin personas en la imagen.")
-    source = st.radio("Origen de la foto", ["Cámara", "Subir foto"], horizontal=True)
-    if source == "Cámara":
-        photo_file = st.camera_input("Tomar foto")
-    else:
-        photo_file = st.file_uploader("Elegir foto", type=["jpg", "jpeg", "png", "webp"])
+def navigate(state: dict, page: str) -> None:
+    state["page"] = page
+    if page not in ANALYSIS_PAGES:
+        for key in ("analysis", "draft", "draft_preview"):
+            state.pop(key, None)
+    if page == "historial":
+        state["history_page"] = 0
 
-    if photo_file is None:
-        return
+
+def analyze_photo(state: dict, encoded: str | None) -> None:
     try:
-        photo = open_photo(photo_file.getvalue())
+        if encoded is None:
+            data = state.get("draft", b"")
+        else:
+            state.pop("draft", None)
+            state.pop("draft_preview", None)
+            if not isinstance(encoded, str) or len(encoded) > ((MAX_BYTES + 2) // 3) * 4:
+                raise ValueError("Elige una foto de hasta 12 MB.")
+            try:
+                data = b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise ValueError("La foto no se pudo abrir. Toma o sube otra.") from exc
+        photo = open_photo(data)
     except ValueError as exc:
-        st.warning(str(exc))
+        state["error"] = str(exc)
         return
 
     preview = preview_photo(photo)
-    st.image(preview, width="stretch")
-    if not st.button("Analizar foto", type="primary", width="stretch",
-                     icon=":material/search:"):
-        return
-
+    state["draft"] = data
+    state["draft_preview"] = preview
     try:
-        with st.spinner("Analizando el residuo…"):
-            prediction = classifier_for().predict(photo)
+        prediction = classifier_for().predict(photo)
     except (OSError, ImportError, RuntimeError, ValueError, TypeError, KeyError):
         logging.getLogger(__name__).exception("Error al clasificar la imagen")
-        st.error("No se pudo analizar la foto. Revisa el registro de la aplicación.")
+        state["error"] = "No se pudo analizar la foto. Revisa el registro de la aplicación."
         return
 
-    st.session_state.analysis = {
-        "id": uuid4().hex,
-        "prediction": prediction,
-        "preview": preview,
-    }
-    navigate("repetir" if prediction.needs_another_photo else "resultado")
+    state["analysis"] = {"id": uuid4().hex, "prediction": prediction, "preview": preview}
+    state.pop("draft", None)
+    state.pop("draft_preview", None)
+    state["page"] = "repetir" if prediction.needs_another_photo else "resultado"
 
 
-def retry_page(analysis: dict) -> None:
-    st.header("Toma otra foto")
-    st.image(analysis["preview"], width="stretch")
-    st.caption("Decisión de depósito")
-    st.subheader(LABELS["no_aceptado"])
-    st.warning("La confianza fue baja. Acerca el objeto y prueba con mejor luz.")
-    if st.button("Tomar o subir otra foto", type="primary", width="stretch"):
-        navigate("foto")
-
-
-def save_result(history: History, analysis: dict, category: str, instruction: str) -> None:
+def save_result(state: dict, history: History, instructions: dict[str, str], category: str) -> None:
+    analysis = state["analysis"]
     try:
-        history.save(analysis["id"], analysis["prediction"], category, instruction)
+        history.save(analysis["id"], analysis["prediction"], category, instructions[category])
     except sqlite3.Error:
-        st.error("No se pudo guardar la clasificación. Intenta nuevamente.")
+        state["error"] = "No se pudo guardar la clasificación. Intenta nuevamente."
         return
-    st.session_state.saved_notice = (
+    state["notice"] = (
         "Clasificación guardada." if category == analysis["prediction"].category
         else "Corrección guardada."
     )
-    st.session_state.history_page = 0
-    navigate("historial")
+    navigate(state, "historial")
 
 
-def result_page(history: History, analysis: dict, instructions: dict[str, str]) -> None:
-    prediction = analysis["prediction"]
-    st.header("Resultado")
-    st.image(analysis["preview"], width="stretch")
-    st.caption("Material sugerido")
-    st.subheader(LABELS[prediction.category])
-    st.progress(prediction.confidence,
-                text=f"Confianza del modelo · {prediction.confidence:.0%}")
-    with st.container(border=True):
-        st.caption("Indicación de depósito")
-        st.write(instructions[prediction.category])
-    if st.button("Confirmar y guardar", type="primary", width="stretch",
-                 icon=":material/check:"):
-        save_result(history, analysis, prediction.category, instructions[prediction.category])
-    if st.button("Corregir resultado", width="stretch", icon=":material/edit:"):
-        navigate("correccion")
-
-
-def correction_page(history: History, analysis: dict, instructions: dict[str, str]) -> None:
-    prediction = analysis["prediction"]
-    st.header("Corregir resultado")
-    st.info(f"Sugerencia de la IA · {LABELS[prediction.category]} · {prediction.confidence:.0%}")
-    choices = tuple(LABELS)
-    category = st.radio(
-        "¿Cuál es la categoría correcta?", choices,
-        index=choices.index(prediction.category), format_func=LABELS.__getitem__,
-    )
-    with st.container(border=True):
-        st.caption("Indicación de depósito")
-        st.write(instructions[category])
-    if st.button("Guardar corrección", type="primary", width="stretch",
-                 disabled=category == prediction.category):
-        save_result(history, analysis, category, instructions[category])
-    if st.button("Volver al resultado", width="stretch"):
-        navigate("resultado")
-
-
-def history_page(history: History, site_name: str) -> None:
-    st.header("Historial")
-    st.caption(site_name)
-    if notice := st.session_state.pop("saved_notice", None):
-        st.success(notice)
-    page = st.session_state.get("history_page", 0)
-    try:
-        rows = history.recent(PAGE_SIZE + 1, PAGE_SIZE * page)
-    except sqlite3.Error:
-        st.error("No se pudo cargar el historial. Intenta nuevamente.")
+def handle_action(state: dict, history: History, instructions: dict[str, str]) -> None:
+    event = st.session_state.get(COMPONENT_KEY, {}).get("action")
+    if not isinstance(event, dict):
         return
-    if not rows:
-        st.info("Todavía no hay clasificaciones guardadas.")
-        return
+    state["revision"] = state.get("revision", 0) + 1
+    state.pop("error", None)
+    state.pop("notice", None)
+    page = state.get("page", "inicio")
+    analysis = state.get("analysis")
+    action = event.get("action")
 
-    for row in rows[:PAGE_SIZE]:
-        time = datetime.fromisoformat(row["created_at"]).astimezone(LOCAL_TIME)
-        state = "Corregido" if row["corrected"] else "Confirmado"
-        with st.container(border=True):
-            st.caption(f"{time:%d/%m/%Y · %H:%M} · {state}")
-            st.markdown(f"**{LABELS[row['final_category']]}**")
-            st.write(row["instruction"])
-            if row["corrected"]:
-                st.caption(f"Sugerencia original · {LABELS[row['prediction']]}")
-
-    older, newer = st.columns(2)
-    if page and newer.button("Más recientes", width="stretch"):
-        st.session_state.history_page = page - 1
-        st.rerun()
-    if len(rows) > PAGE_SIZE and older.button("Más antiguos", width="stretch"):
-        st.session_state.history_page = page + 1
-        st.rerun()
+    if action == "navigate":
+        target = event.get("page")
+        if not isinstance(target, str):
+            return
+        if target in ("inicio", "historial", "foto"):
+            navigate(state, target)
+        elif analysis and (page, target) in {("resultado", "correccion"), ("correccion", "resultado")}:
+            navigate(state, target)
+    elif action == "analyze" and page == "foto":
+        analyze_photo(state, event.get("photo"))
+    elif action == "save" and page == "resultado" and analysis:
+        save_result(state, history, instructions, analysis["prediction"].category)
+    elif action == "save-correction" and page == "correccion" and analysis:
+        category = event.get("category")
+        if isinstance(category, str) and category in LABELS and category != analysis["prediction"].category:
+            save_result(state, history, instructions, category)
+    elif action == "history-page" and page == "historial" and event.get("step") in ("-1", "1"):
+        state["history_page"] = max(0, state.get("history_page", 0) + int(event["step"]))
 
 
 def main() -> None:
-    st.set_page_config(page_title="Recicla en la sede", page_icon="♻️", layout="centered")
-    st.markdown(STYLES, unsafe_allow_html=True)
-    st.markdown("**Recicla en la sede**")
+    st.set_page_config(page_title="Recicla en la sede", page_icon="♻️", layout="wide")
+    st.html(SHELL)
     try:
         site_name, instructions = load_site()
         db_path = Path(os.getenv("RECICLA_DB", str(ROOT / ".recicla" / "historial.sqlite3")))
@@ -226,21 +140,24 @@ def main() -> None:
         st.error("No se pudo iniciar la aplicación. Revisa la configuración y la base de datos.")
         return
 
-    page = st.session_state.get("page", "inicio")
-    analysis = st.session_state.get("analysis")
+    state = st.session_state.setdefault("recicla_view", {})
+    page = state.get("page", "inicio")
+    if page in ANALYSIS_PAGES and not state.get("analysis"):
+        navigate(state, "inicio")
+        page = "inicio"
+    rows = []
     if page == "historial":
-        history_page(history, site_name)
-    elif page == "foto":
-        photo_page()
-    elif analysis is not None and page == "resultado":
-        result_page(history, analysis, instructions)
-    elif analysis is not None and page == "correccion":
-        correction_page(history, analysis, instructions)
-    elif analysis is not None and page == "repetir":
-        retry_page(analysis)
-    else:
-        home_page(site_name)
-    navigation()
+        try:
+            rows = history.recent(PAGE_SIZE + 1, PAGE_SIZE * state.get("history_page", 0))
+        except sqlite3.Error:
+            state["error"] = "No se pudo cargar el historial. Intenta nuevamente."
+
+    content = render_app(page, site_name, instructions, state, rows=rows[:PAGE_SIZE], has_next=len(rows) > PAGE_SIZE)
+    interface()(
+        data={"markup": content, "revision": state.get("revision", 0)},
+        key=COMPONENT_KEY,
+        on_action_change=lambda: handle_action(state, history, instructions),
+    )
 
 
 if __name__ == "__main__":
